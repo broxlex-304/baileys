@@ -13,8 +13,27 @@ const {
 } = require("@whiskeysockets/baileys");
 
 const PORT = Number(process.env.PORT) || 10000;
-const AUTH_DIR = process.env.AUTH_DIR || "./baileys_auth";
+let AUTH_DIR = process.env.AUTH_DIR || "./baileys_auth";
 const API_KEY = (process.env.API_KEY || process.env.HF_TOKEN || "").trim();
+
+function resolveAuthDir() {
+  const candidates = [AUTH_DIR, "./baileys_auth"].filter(
+    (p, i, a) => p && a.indexOf(p) === i
+  );
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const testFile = `${dir}/.write_test`;
+      fs.writeFileSync(testFile, "ok");
+      fs.unlinkSync(testFile);
+      AUTH_DIR = dir;
+      return dir;
+    } catch (e) {
+      console.warn("AUTH_DIR not writable (%s): %s", dir, e.message);
+    }
+  }
+  throw new Error("No writable AUTH_DIR (remove /var/data on Render Free)");
+}
 const KEEP_ALIVE_MINUTES = Math.max(2, Number(process.env.KEEP_ALIVE_MINUTES) || 5);
 
 const app = express();
@@ -86,7 +105,7 @@ async function startSession() {
     linked = false;
     await endSocket();
 
-    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    resolveAuthDir();
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     const { version } = await fetchLatestBaileysVersion();
   const registered = Boolean(state.creds?.registered);
@@ -286,6 +305,12 @@ app.post("/api/send", requireToken, async (req, res) => {
 });
 
 app.listen(PORT, "0.0.0.0", () => {
+  try {
+    resolveAuthDir();
+  } catch (e) {
+    console.error(e.message);
+    process.exit(1);
+  }
   console.log(`martech-baileys listening on :${PORT}, auth_dir=${AUTH_DIR}`);
   if (process.env.CLEAR_AUTH_ON_BOOT === "1") {
     clearAuthDir();
