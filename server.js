@@ -24,6 +24,7 @@ let sock = null;
 let qrRaw = null;
 let linked = false;
 let sessionStarting = true;
+let sessionBootPromise = null;
 
 function statusPayload() {
   if (linked) {
@@ -55,56 +56,117 @@ function requireToken(req, res, next) {
   return next();
 }
 
+function clearAuthDir() {
+  try {
+    if (fs.existsSync(AUTH_DIR)) {
+      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    }
+  } catch (e) {
+    console.error("clearAuthDir:", e.message);
+  }
+}
+
+async function endSocket() {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners();
+    await sock.ws?.close?.();
+  } catch (e) {
+    console.warn("endSocket:", e.message);
+  }
+  sock = null;
+}
+
 async function startSession() {
-  sessionStarting = true;
-  fs.mkdirSync(AUTH_DIR, { recursive: true });
+  if (sessionBootPromise) return sessionBootPromise;
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  sessionBootPromise = (async () => {
+    sessionStarting = true;
+    qrRaw = null;
+    linked = false;
+    await endSocket();
 
-  sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: "silent" }),
-    printQRInTerminal: false,
-    browser: Browsers.macOS("Desktop"),
-  });
+    fs.mkdirSync(AUTH_DIR, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    const { version } = await fetchLatestBaileysVersion();
+  const registered = Boolean(state.creds?.registered);
+  console.log(
+    "Baileys boot: registered=%s auth_dir=%s",
+    registered,
+    AUTH_DIR
+  );
 
-  sock.ev.on("creds.update", saveCreds);
-  sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
-    if (qr) {
-      qrRaw = qr;
-      sessionStarting = false;
-    }
-    if (connection === "open") {
-      linked = true;
-      qrRaw = null;
-      sessionStarting = false;
-      console.log("WhatsApp session connected");
-    }
-    if (connection === "close") {
-      linked = false;
-      sessionStarting = true;
-      const code = lastDisconnect?.error?.output?.statusCode;
-      console.warn("WhatsApp connection closed, code=%s", code);
-      if (code === DisconnectReason.loggedOut) {
-        try {
-          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        } catch (e) {
-          console.error("Failed to clear auth dir:", e.message);
-        }
-        qrRaw = null;
+    sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: "warn" }),
+      printQRInTerminal: false,
+      browser: Browsers.macOS("Desktop"),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+    });
+
+    sock.ev.on("creds.update", saveCreds);
+    sock.ev.on("connection.update", (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      console.log(
+        "connection.update connection=%s qr=%s",
+        connection || "?",
+        qr ? "yes" : "no"
+      );
+      if (qr) {
+        qrRaw = qr;
+        sessionStarting = false;
       }
-      setTimeout(() => {
-        startSession().catch((err) => {
-          console.error("Session restart failed:", err);
-          sessionStarting = false;
-        });
-      }, 3000);
-    }
-  });
+      if (connection === "open") {
+        linked = true;
+        qrRaw = null;
+        sessionStarting = false;
+        console.log("WhatsApp session connected");
+      }
+      if (connection === "close") {
+        linked = false;
+        qrRaw = null;
+        sessionStarting = true;
+        const code = lastDisconnect?.error?.output?.statusCode;
+        console.warn("WhatsApp connection closed, code=%s", code);
+        if (code === DisconnectReason.loggedOut) {
+          clearAuthDir();
+        }
+        sessionBootPromise = null;
+        setTimeout(() => {
+          startSession().catch((err) => {
+            console.error("Session restart failed:", err);
+            sessionStarting = false;
+            sessionBootPromise = null;
+          });
+        }, 3000);
+      }
+    });
 
-  sessionStarting = false;
+    if (!registered) {
+      sessionStarting = true;
+    } else {
+      sessionStarting = false;
+    }
+  })();
+
+  try {
+    await sessionBootPromise;
+  } finally {
+    if (linked || qrRaw) {
+      sessionBootPromise = null;
+    }
+  }
+}
+
+async function resetSession() {
+  sessionBootPromise = null;
+  linked = false;
+  qrRaw = null;
+  await endSocket();
+  clearAuthDir();
+  await startSession();
 }
 
 /** Render free tier sleeps after ~15m without inbound HTTP. Self-ping uses public URL. */
@@ -137,7 +199,12 @@ function startKeepAlive() {
 
 // Public — chatbot keep-alive ping hits GET /
 app.get("/health", (_req, res) => {
-  res.json({ ok: true, linked });
+  res.json({
+    ok: true,
+    linked,
+    qr_ready: Boolean(qrRaw),
+    session_starting: sessionStarting,
+  });
 });
 
 app.get("/", (_req, res) => {
@@ -156,15 +223,28 @@ app.get("/api/qr", requireToken, async (_req, res) => {
   if (linked) {
     return res.json({ status: "connected" });
   }
-  if (sessionStarting || !qrRaw) {
+  if (!qrRaw) {
     return res.json({
       status: "generating",
-      message: "Session starting or QR not ready yet",
+      message: sessionStarting
+        ? "Session starting — wait or POST /api/reset"
+        : "QR not ready — try POST /api/reset with API_KEY",
+      qr_ready: false,
+      session_starting: sessionStarting,
     });
   }
   try {
     const qr_base64 = await QRCode.toDataURL(qrRaw);
     return res.json({ status: "waiting", qr_base64 });
+  } catch (err) {
+    return res.status(500).json({ error: String(err.message || err) });
+  }
+});
+
+app.post("/api/reset", requireToken, async (_req, res) => {
+  try {
+    await resetSession();
+    return res.json({ status: "reset", message: "Auth cleared; fetch QR again" });
   } catch (err) {
     return res.status(500).json({ error: String(err.message || err) });
   }
@@ -207,9 +287,13 @@ app.post("/api/send", requireToken, async (req, res) => {
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`martech-baileys listening on :${PORT}, auth_dir=${AUTH_DIR}`);
+  if (process.env.CLEAR_AUTH_ON_BOOT === "1") {
+    clearAuthDir();
+  }
   startKeepAlive();
   startSession().catch((err) => {
     console.error("Initial session start failed:", err);
     sessionStarting = false;
+    sessionBootPromise = null;
   });
 });
