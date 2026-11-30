@@ -1,0 +1,20 @@
+# Optional: Render Blueprint — import repo or paste these settings manually.
+services:
+  - type: web
+    name: martech-baileys
+    runtime: node
+    plan: starter
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: AUTH_DIR
+        value: /var/data/baileys_auth
+      - key: API_KEY
+        generateValue: true
+    disk:
+      name: baileys-session
+      mountPath: /var/data
+      sizeGB: 1

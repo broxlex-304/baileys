@@ -1,0 +1,185 @@
+"use strict";
+
+const fs = require("fs");
+const express = require("express");
+const QRCode = require("qrcode");
+const pino = require("pino");
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  Browsers,
+  fetchLatestBaileysVersion,
+} = require("@whiskeysockets/baileys");
+
+const PORT = Number(process.env.PORT) || 10000;
+const AUTH_DIR = process.env.AUTH_DIR || "./baileys_auth";
+const API_KEY = (process.env.API_KEY || process.env.HF_TOKEN || "").trim();
+
+const app = express();
+app.use(express.json({ limit: "1mb" }));
+
+let sock = null;
+let qrRaw = null;
+let linked = false;
+let sessionStarting = true;
+
+function statusPayload() {
+  if (linked) {
+    return { service: "martech-baileys", linked: true, status: "connected" };
+  }
+  if (sessionStarting || !qrRaw) {
+    return {
+      service: "martech-baileys",
+      linked: false,
+      status: "disconnected",
+      message: sessionStarting ? "starting" : "scan_qr",
+    };
+  }
+  return { service: "martech-baileys", linked: false, status: "disconnected" };
+}
+
+function requireToken(req, res, next) {
+  if (!API_KEY) return next();
+
+  const header =
+    req.headers.authorization || req.headers.apikey || req.headers["x-api-key"];
+  if (!header) {
+    return res.status(401).json({ error: "Missing Authorization header" });
+  }
+  const token = String(header).replace(/^Bearer\s+/i, "").trim();
+  if (token !== API_KEY) {
+    return res.status(403).json({ error: "Invalid Token" });
+  }
+  return next();
+}
+
+async function startSession() {
+  sessionStarting = true;
+  fs.mkdirSync(AUTH_DIR, { recursive: true });
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { version } = await fetchLatestBaileysVersion();
+
+  sock = makeWASocket({
+    version,
+    auth: state,
+    logger: pino({ level: "silent" }),
+    printQRInTerminal: false,
+    browser: Browsers.macOS("Desktop"),
+  });
+
+  sock.ev.on("creds.update", saveCreds);
+  sock.ev.on("connection.update", ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      qrRaw = qr;
+      sessionStarting = false;
+    }
+    if (connection === "open") {
+      linked = true;
+      qrRaw = null;
+      sessionStarting = false;
+      console.log("WhatsApp session connected");
+    }
+    if (connection === "close") {
+      linked = false;
+      sessionStarting = true;
+      const code = lastDisconnect?.error?.output?.statusCode;
+      console.warn("WhatsApp connection closed, code=%s", code);
+      if (code === DisconnectReason.loggedOut) {
+        try {
+          fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        } catch (e) {
+          console.error("Failed to clear auth dir:", e.message);
+        }
+        qrRaw = null;
+      }
+      setTimeout(() => {
+        startSession().catch((err) => {
+          console.error("Session restart failed:", err);
+          sessionStarting = false;
+        });
+      }, 3000);
+    }
+  });
+
+  sessionStarting = false;
+}
+
+// Public — chatbot keep-alive ping hits GET /
+app.get("/health", (_req, res) => {
+  res.json({ ok: true, linked });
+});
+
+app.get("/", (_req, res) => {
+  res.json(statusPayload());
+});
+
+app.get("/status", (_req, res) => {
+  res.json(statusPayload());
+});
+
+app.get("/api/status", (_req, res) => {
+  res.json(statusPayload());
+});
+
+app.get("/api/qr", requireToken, async (_req, res) => {
+  if (linked) {
+    return res.json({ status: "connected" });
+  }
+  if (sessionStarting || !qrRaw) {
+    return res.json({
+      status: "generating",
+      message: "Session starting or QR not ready yet",
+    });
+  }
+  try {
+    const qr_base64 = await QRCode.toDataURL(qrRaw);
+    return res.json({ status: "waiting", qr_base64 });
+  } catch (err) {
+    return res.status(500).json({ error: String(err.message || err) });
+  }
+});
+
+app.post("/api/send", requireToken, async (req, res) => {
+  if (!linked || !sock) {
+    return res.status(503).json({ error: "Not connected", status: "disconnected" });
+  }
+
+  const { number } = req.body || {};
+  const text =
+    req.body?.text ||
+    req.body?.message ||
+    req.body?.textMessage?.text;
+
+  if (!number || !text) {
+    return res.status(400).json({ error: "Missing number or text" });
+  }
+
+  const digits = String(number).replace(/\D/g, "");
+  if (digits.length < 8) {
+    return res.status(400).json({ error: "Invalid number" });
+  }
+
+  try {
+    const lookup = await sock.onWhatsApp(`${digits}@s.whatsapp.net`);
+    const row = lookup && lookup[0];
+    if (!row?.exists) {
+      return res.status(400).json({ error: "Number not on WhatsApp" });
+    }
+    const jid = row.jid || `${digits}@s.whatsapp.net`;
+    await sock.sendMessage(jid, { text: String(text) });
+    return res.json({ status: "sent", number: digits });
+  } catch (err) {
+    console.error("send failed:", err);
+    return res.status(500).json({ error: String(err.message || err) });
+  }
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`martech-baileys listening on :${PORT}, auth_dir=${AUTH_DIR}`);
+  startSession().catch((err) => {
+    console.error("Initial session start failed:", err);
+    sessionStarting = false;
+  });
+});
