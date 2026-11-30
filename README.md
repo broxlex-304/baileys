@@ -74,8 +74,17 @@ git remote add origin https://github.com/YOUR_USER/martech-baileys.git
 git push -u origin main
 ```
 
+## Render Free plan (stay awake)
+
+Render sleeps the service after **~15 minutes** with no inbound HTTP.
+
+This app **self-pings** `GET /health` every **5 minutes** when `RENDER_EXTERNAL_URL` is set (Render does this automatically). Optional: `KEEP_ALIVE_MINUTES=4`, or `KEEP_ALIVE_URL` if you are not on Render.
+
+**While the process is running**, that usually keeps the instance warm. **While spun down**, nothing runs — use a free external monitor (e.g. [UptimeRobot](https://uptimerobot.com) every 5m on `/health`) or wire **chatbot21** Baileys URL so HF’s existing ~4m keep-awake pings your base URL.
+
+Free has **no persistent disk** — session files are lost on redeploy/cold start; scan QR again when needed.
+
 ## Notes
 
 - Use a **dedicated** WhatsApp number; Baileys is unofficial and can be banned.
-- Free Render tiers **sleep** — use Starter + disk, or expect slow first QR after idle.
-- If logged out from the phone, delete the Render disk folder or clear auth and scan QR again.
+- If logged out from the phone, delete `baileys_auth` (or disk data) and scan QR again.

@@ -15,6 +15,7 @@ const {
 const PORT = Number(process.env.PORT) || 10000;
 const AUTH_DIR = process.env.AUTH_DIR || "./baileys_auth";
 const API_KEY = (process.env.API_KEY || process.env.HF_TOKEN || "").trim();
+const KEEP_ALIVE_MINUTES = Math.max(2, Number(process.env.KEEP_ALIVE_MINUTES) || 5);
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -106,6 +107,34 @@ async function startSession() {
   sessionStarting = false;
 }
 
+/** Render free tier sleeps after ~15m without inbound HTTP. Self-ping uses public URL. */
+function startKeepAlive() {
+  const base = (
+    process.env.RENDER_EXTERNAL_URL ||
+    process.env.PUBLIC_URL ||
+    process.env.KEEP_ALIVE_URL ||
+    ""
+  ).trim();
+  if (!base) {
+    console.log(
+      "Keep-alive: off (Render sets RENDER_EXTERNAL_URL; or set KEEP_ALIVE_URL)"
+    );
+    return;
+  }
+  const url = `${base.replace(/\/$/, "")}/health`;
+  const ping = async () => {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      console.log(`Keep-alive ${url} → HTTP ${res.status}`);
+    } catch (err) {
+      console.warn("Keep-alive failed:", err.message || err);
+    }
+  };
+  setTimeout(ping, 45_000);
+  setInterval(ping, KEEP_ALIVE_MINUTES * 60 * 1000);
+  console.log(`Keep-alive: every ${KEEP_ALIVE_MINUTES}m → ${url}`);
+}
+
 // Public — chatbot keep-alive ping hits GET /
 app.get("/health", (_req, res) => {
   res.json({ ok: true, linked });
@@ -178,6 +207,7 @@ app.post("/api/send", requireToken, async (req, res) => {
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`martech-baileys listening on :${PORT}, auth_dir=${AUTH_DIR}`);
+  startKeepAlive();
   startSession().catch((err) => {
     console.error("Initial session start failed:", err);
     sessionStarting = false;
