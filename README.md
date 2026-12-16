@@ -85,7 +85,18 @@ This app **self-pings** `GET /health` every **5 minutes** when `RENDER_EXTERNAL_
 
 Free has **no persistent disk** — session files are lost on redeploy/cold start; scan QR again when needed.
 
+## Troubleshooting: `bad-request` while Connected
+
+If `/status` says connected but `/api/send` returns `{"error":"bad-request"}`:
+
+1. Call `POST /api/diagnose` with `{ "number": "<recipient digits>" }` (same auth as send).
+2. If `lookup.exists` is true and **self-send to phone JID fails**, the issue is **LID addressing**, not the recipient number.
+3. **Fix:** after `onWhatsApp`, send to `row.lid || row.jid` (prefer `@lid`).
+
+Do not burn time on QR loops or Evolution-style payload variants when diagnose already shows PN self-send `bad-request`.
+
 ## Notes
 
 - Use a **dedicated** WhatsApp number; Baileys is unofficial and can be banned.
 - If logged out from the phone, delete `baileys_auth` (or disk data) and scan QR again.
+- Linked QR phone (`me`) may differ from the admin **recipient** number — that is normal.
