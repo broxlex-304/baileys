@@ -270,10 +270,29 @@ app.post("/api/reset", requireToken, async (_req, res) => {
   }
 });
 
+function linkedIdentities() {
+  const pn = sock?.user?.id ? jidNormalizedUser(sock.user.id) : null;
+  // LID is required on many accounts after WhatsApp's identity migration.
+  const lid =
+    sock?.user?.lid ||
+    sock?.authState?.creds?.me?.lid ||
+    null;
+  return { pn, lid };
+}
+
+async function trySend(jid, text) {
+  try {
+    const result = await sock.sendMessage(jid, { text: String(text) });
+    return { ok: true, jid, message_id: result?.key?.id || null };
+  } catch (err) {
+    return { ok: false, jid, error: String(err.message || err) };
+  }
+}
+
 /**
- * Evidence-only probe (no message to the target number).
- * - lookup: WhatsApp onWhatsApp result for the recipient
- * - self_send: control — can this linked account send to itself?
+ * Evidence probe.
+ * DIAGNOSE proved: recipient exists, but PN self-send fails with bad-request.
+ * Claim under test: sends must target @lid when WhatsApp provides one.
  */
 app.post("/api/diagnose", requireToken, async (req, res) => {
   if (!linked || !sock) {
@@ -281,14 +300,16 @@ app.post("/api/diagnose", requireToken, async (req, res) => {
   }
 
   const digits = String(req.body?.number || "").replace(/\D/g, "");
-  const me = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
+  const { pn: me, lid: meLid } = linkedIdentities();
   const out = {
     service: "martech-baileys",
     linked: true,
     me,
+    me_lid: meLid,
     digits: digits || null,
     lookup: null,
-    self_send: null,
+    self_send_pn: null,
+    self_send_lid: null,
   };
 
   if (digits.length >= 8) {
@@ -316,23 +337,25 @@ app.post("/api/diagnose", requireToken, async (req, res) => {
   }
 
   if (me) {
-    try {
-      const result = await sock.sendMessage(me, {
-        text: "Martech Baileys diagnose: self-send OK",
-      });
-      out.self_send = { ok: true, jid: me, message_id: result?.key?.id || null };
-    } catch (err) {
-      out.self_send = { ok: false, jid: me, error: String(err.message || err) };
-    }
+    out.self_send_pn = await trySend(me, "Martech Baileys diagnose: self-send PN");
   } else {
-    out.self_send = { ok: false, error: "No sock.user.id" };
+    out.self_send_pn = { ok: false, error: "No sock.user.id" };
   }
+
+  if (meLid) {
+    out.self_send_lid = await trySend(meLid, "Martech Baileys diagnose: self-send LID");
+  } else {
+    out.self_send_lid = { ok: false, error: "No me.lid on this session" };
+  }
+
+  // Back-compat field for older admin UI parsing
+  out.self_send = out.self_send_lid?.ok
+    ? out.self_send_lid
+    : out.self_send_pn;
 
   return res.json(out);
 });
 
-// Send path restored to pre-regression shape (commit 58aab3c).
-// Diagnose lives above; do not invent alternate JID/send tricks here.
 app.post("/api/send", requireToken, async (req, res) => {
   if (!linked || !sock) {
     return res.status(503).json({ error: "Not connected", status: "disconnected" });
@@ -353,18 +376,41 @@ app.post("/api/send", requireToken, async (req, res) => {
     return res.status(400).json({ error: "Invalid number" });
   }
 
+  const { pn: me, lid: meLid } = linkedIdentities();
+
   try {
     const lookup = await sock.onWhatsApp(`${digits}@s.whatsapp.net`);
     const row = lookup && lookup[0];
     if (!row?.exists) {
-      return res.status(400).json({ error: "Number not on WhatsApp" });
+      return res.status(400).json({
+        error: "Number not on WhatsApp",
+        me,
+        me_lid: meLid,
+      });
     }
-    const jid = row.jid || `${digits}@s.whatsapp.net`;
-    await sock.sendMessage(jid, { text: String(text) });
-    return res.json({ status: "sent", number: digits });
+
+    // Prefer LID when WhatsApp returns one (PN send is failing with bad-request
+    // on this account even for self; see /api/diagnose).
+    const dest = row.lid || row.jid || `${digits}@s.whatsapp.net`;
+    const via = row.lid ? "lid" : "pn";
+
+    await sock.sendMessage(dest, { text: String(text) });
+    return res.json({
+      status: "sent",
+      number: digits,
+      jid: dest,
+      via,
+      me,
+      me_lid: meLid,
+      lookup: { jid: row.jid || null, lid: row.lid || null },
+    });
   } catch (err) {
     console.error("send failed:", err);
-    return res.status(500).json({ error: String(err.message || err) });
+    return res.status(500).json({
+      error: String(err.message || err),
+      me,
+      me_lid: meLid,
+    });
   }
 });
 
