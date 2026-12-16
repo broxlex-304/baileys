@@ -289,18 +289,39 @@ app.post("/api/send", requireToken, async (req, res) => {
     return res.status(400).json({ error: "Invalid number" });
   }
 
+  // Prefer onWhatsApp JID when it works; WhatsApp often returns Boom
+  // "bad-request" on that IQ while sendMessage still succeeds — fall through.
+  const fallbackJid = `${digits}@s.whatsapp.net`;
+  let jid = fallbackJid;
   try {
-    const lookup = await sock.onWhatsApp(`${digits}@s.whatsapp.net`);
-    const row = lookup && lookup[0];
-    if (!row?.exists) {
+    const lookup = await sock.onWhatsApp(fallbackJid);
+    const row = Array.isArray(lookup) ? lookup[0] : null;
+    if (row?.exists === false) {
       return res.status(400).json({ error: "Number not on WhatsApp" });
     }
-    const jid = row.jid || `${digits}@s.whatsapp.net`;
+    if (row?.jid) jid = row.jid;
+  } catch (lookupErr) {
+    console.warn(
+      "onWhatsApp failed (%s); sending to %s anyway",
+      lookupErr.message || lookupErr,
+      fallbackJid
+    );
+  }
+
+  try {
     await sock.sendMessage(jid, { text: String(text) });
-    return res.json({ status: "sent", number: digits });
+    return res.json({ status: "sent", number: digits, jid });
   } catch (err) {
     console.error("send failed:", err);
-    return res.status(500).json({ error: String(err.message || err) });
+    const msg = String(err.message || err);
+    // Surface protocol errors clearly; clients map this to admin test UI.
+    return res.status(500).json({
+      error: msg,
+      hint:
+        msg === "bad-request"
+          ? "WhatsApp rejected the send IQ — re-scan QR (POST /api/reset) or confirm the number"
+          : undefined,
+    });
   }
 });
 
