@@ -270,6 +270,67 @@ app.post("/api/reset", requireToken, async (_req, res) => {
   }
 });
 
+/**
+ * Evidence-only probe (no message to the target number).
+ * - lookup: WhatsApp onWhatsApp result for the recipient
+ * - self_send: control — can this linked account send to itself?
+ */
+app.post("/api/diagnose", requireToken, async (req, res) => {
+  if (!linked || !sock) {
+    return res.status(503).json({ error: "Not connected", status: "disconnected" });
+  }
+
+  const digits = String(req.body?.number || "").replace(/\D/g, "");
+  const me = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
+  const out = {
+    service: "martech-baileys",
+    linked: true,
+    me,
+    digits: digits || null,
+    lookup: null,
+    self_send: null,
+  };
+
+  if (digits.length >= 8) {
+    const probeJid = `${digits}@s.whatsapp.net`;
+    try {
+      const lookup = await sock.onWhatsApp(probeJid);
+      const row = Array.isArray(lookup) ? lookup[0] : null;
+      out.lookup = {
+        ok: true,
+        probe_jid: probeJid,
+        exists: Boolean(row?.exists),
+        jid: row?.jid || null,
+        lid: row?.lid || null,
+        raw: row || null,
+      };
+    } catch (err) {
+      out.lookup = {
+        ok: false,
+        probe_jid: probeJid,
+        error: String(err.message || err),
+      };
+    }
+  } else {
+    out.lookup = { ok: false, error: "Missing or invalid number" };
+  }
+
+  if (me) {
+    try {
+      const result = await sock.sendMessage(me, {
+        text: "Martech Baileys diagnose: self-send OK",
+      });
+      out.self_send = { ok: true, jid: me, message_id: result?.key?.id || null };
+    } catch (err) {
+      out.self_send = { ok: false, jid: me, error: String(err.message || err) };
+    }
+  } else {
+    out.self_send = { ok: false, error: "No sock.user.id" };
+  }
+
+  return res.json(out);
+});
+
 app.post("/api/send", requireToken, async (req, res) => {
   if (!linked || !sock) {
     return res.status(503).json({ error: "Not connected", status: "disconnected" });
@@ -290,10 +351,35 @@ app.post("/api/send", requireToken, async (req, res) => {
     return res.status(400).json({ error: "Invalid number" });
   }
 
-  // Skip onWhatsApp — recent WA builds often return Boom "bad-request" on that
-  // IQ even for valid numbers. sendMessage with a normalized PN JID is enough.
-  const jid = jidNormalizedUser(`${digits}@s.whatsapp.net`);
   const me = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
+  const fallbackJid = jidNormalizedUser(`${digits}@s.whatsapp.net`);
+  let jid = fallbackJid;
+  let lookup = null;
+
+  // Resolve PN → canonical JID when possible (Baileys docs: use onWhatsApp jid).
+  try {
+    const rows = await sock.onWhatsApp(fallbackJid);
+    const row = Array.isArray(rows) ? rows[0] : null;
+    lookup = {
+      ok: true,
+      exists: Boolean(row?.exists),
+      jid: row?.jid || null,
+      lid: row?.lid || null,
+    };
+    if (row?.exists === false) {
+      return res.status(400).json({
+        error: "Number not on WhatsApp",
+        number: digits,
+        jid: fallbackJid,
+        me,
+        lookup,
+      });
+    }
+    if (row?.jid) jid = jidNormalizedUser(row.jid);
+  } catch (lookupErr) {
+    lookup = { ok: false, error: String(lookupErr.message || lookupErr) };
+    console.warn("onWhatsApp failed (%s); will still attempt send to %s", lookup.error, fallbackJid);
+  }
 
   try {
     const result = await sock.sendMessage(jid, { text: String(text) });
@@ -302,22 +388,20 @@ app.post("/api/send", requireToken, async (req, res) => {
       number: digits,
       jid,
       me,
+      lookup,
       message_id: result?.key?.id || null,
     });
   } catch (err) {
-    console.error("send failed to %s (me=%s):", jid, me, err);
+    console.error("send failed to %s (me=%s) lookup=%j:", jid, me, lookup, err);
     const msg = String(err.message || err);
-    if (msg === "bad-request" || /not-authorized|forbidden/i.test(msg)) {
-      // Socket reported open but crypto/session is stale — force re-pair UX.
-      linked = false;
-    }
     return res.status(500).json({
       error: msg,
       jid,
       me,
+      lookup,
       hint:
         msg === "bad-request"
-          ? "Session looks connected but WhatsApp rejected send — use Logout/Unlink, then Fetch QR and scan again. Confirm admin number is on WhatsApp."
+          ? "WhatsApp rejected send IQ. Check /api/diagnose: if lookup.exists is false the recipient has no WhatsApp; if self_send fails the linked session cannot send at all."
           : undefined,
     });
   }

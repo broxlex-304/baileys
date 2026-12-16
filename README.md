@@ -10,6 +10,7 @@ Small **Node.js + [@whiskeysockets/baileys](https://github.com/WhiskeySockets/Ba
 | GET | `/` , `/status`, `/api/status` | No | `status: "connected"` when linked |
 | GET | `/api/qr` | `apikey` or `Bearer` | QR or `{ status: "connected" }` |
 | POST | `/api/send` | `apikey` or `Bearer` | Send text (`number`, `text` / `message` / `textMessage.text`) |
+| POST | `/api/diagnose` | `apikey` or `Bearer` | Probe recipient via `onWhatsApp` + control self-send (no msg to recipient) |
 
 ## Deploy on Render (Web Service)
 
