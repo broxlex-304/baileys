@@ -10,6 +10,7 @@ const {
   DisconnectReason,
   Browsers,
   fetchLatestBaileysVersion,
+  jidNormalizedUser,
 } = require("@whiskeysockets/baileys");
 
 const PORT = Number(process.env.PORT) || 10000;
@@ -289,37 +290,34 @@ app.post("/api/send", requireToken, async (req, res) => {
     return res.status(400).json({ error: "Invalid number" });
   }
 
-  // Prefer onWhatsApp JID when it works; WhatsApp often returns Boom
-  // "bad-request" on that IQ while sendMessage still succeeds — fall through.
-  const fallbackJid = `${digits}@s.whatsapp.net`;
-  let jid = fallbackJid;
-  try {
-    const lookup = await sock.onWhatsApp(fallbackJid);
-    const row = Array.isArray(lookup) ? lookup[0] : null;
-    if (row?.exists === false) {
-      return res.status(400).json({ error: "Number not on WhatsApp" });
-    }
-    if (row?.jid) jid = row.jid;
-  } catch (lookupErr) {
-    console.warn(
-      "onWhatsApp failed (%s); sending to %s anyway",
-      lookupErr.message || lookupErr,
-      fallbackJid
-    );
-  }
+  // Skip onWhatsApp — recent WA builds often return Boom "bad-request" on that
+  // IQ even for valid numbers. sendMessage with a normalized PN JID is enough.
+  const jid = jidNormalizedUser(`${digits}@s.whatsapp.net`);
+  const me = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
 
   try {
-    await sock.sendMessage(jid, { text: String(text) });
-    return res.json({ status: "sent", number: digits, jid });
+    const result = await sock.sendMessage(jid, { text: String(text) });
+    return res.json({
+      status: "sent",
+      number: digits,
+      jid,
+      me,
+      message_id: result?.key?.id || null,
+    });
   } catch (err) {
-    console.error("send failed:", err);
+    console.error("send failed to %s (me=%s):", jid, me, err);
     const msg = String(err.message || err);
-    // Surface protocol errors clearly; clients map this to admin test UI.
+    if (msg === "bad-request" || /not-authorized|forbidden/i.test(msg)) {
+      // Socket reported open but crypto/session is stale — force re-pair UX.
+      linked = false;
+    }
     return res.status(500).json({
       error: msg,
+      jid,
+      me,
       hint:
         msg === "bad-request"
-          ? "WhatsApp rejected the send IQ — re-scan QR (POST /api/reset) or confirm the number"
+          ? "Session looks connected but WhatsApp rejected send — use Logout/Unlink, then Fetch QR and scan again. Confirm admin number is on WhatsApp."
           : undefined,
     });
   }
