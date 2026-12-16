@@ -331,6 +331,8 @@ app.post("/api/diagnose", requireToken, async (req, res) => {
   return res.json(out);
 });
 
+// Send path restored to pre-regression shape (commit 58aab3c).
+// Diagnose lives above; do not invent alternate JID/send tricks here.
 app.post("/api/send", requireToken, async (req, res) => {
   if (!linked || !sock) {
     return res.status(503).json({ error: "Not connected", status: "disconnected" });
@@ -351,59 +353,18 @@ app.post("/api/send", requireToken, async (req, res) => {
     return res.status(400).json({ error: "Invalid number" });
   }
 
-  const me = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
-  const fallbackJid = jidNormalizedUser(`${digits}@s.whatsapp.net`);
-  let jid = fallbackJid;
-  let lookup = null;
-
-  // Resolve PN → canonical JID when possible (Baileys docs: use onWhatsApp jid).
   try {
-    const rows = await sock.onWhatsApp(fallbackJid);
-    const row = Array.isArray(rows) ? rows[0] : null;
-    lookup = {
-      ok: true,
-      exists: Boolean(row?.exists),
-      jid: row?.jid || null,
-      lid: row?.lid || null,
-    };
-    if (row?.exists === false) {
-      return res.status(400).json({
-        error: "Number not on WhatsApp",
-        number: digits,
-        jid: fallbackJid,
-        me,
-        lookup,
-      });
+    const lookup = await sock.onWhatsApp(`${digits}@s.whatsapp.net`);
+    const row = lookup && lookup[0];
+    if (!row?.exists) {
+      return res.status(400).json({ error: "Number not on WhatsApp" });
     }
-    if (row?.jid) jid = jidNormalizedUser(row.jid);
-  } catch (lookupErr) {
-    lookup = { ok: false, error: String(lookupErr.message || lookupErr) };
-    console.warn("onWhatsApp failed (%s); will still attempt send to %s", lookup.error, fallbackJid);
-  }
-
-  try {
-    const result = await sock.sendMessage(jid, { text: String(text) });
-    return res.json({
-      status: "sent",
-      number: digits,
-      jid,
-      me,
-      lookup,
-      message_id: result?.key?.id || null,
-    });
+    const jid = row.jid || `${digits}@s.whatsapp.net`;
+    await sock.sendMessage(jid, { text: String(text) });
+    return res.json({ status: "sent", number: digits });
   } catch (err) {
-    console.error("send failed to %s (me=%s) lookup=%j:", jid, me, lookup, err);
-    const msg = String(err.message || err);
-    return res.status(500).json({
-      error: msg,
-      jid,
-      me,
-      lookup,
-      hint:
-        msg === "bad-request"
-          ? "WhatsApp rejected send IQ. Check /api/diagnose: if lookup.exists is false the recipient has no WhatsApp; if self_send fails the linked session cannot send at all."
-          : undefined,
-    });
+    console.error("send failed:", err);
+    return res.status(500).json({ error: String(err.message || err) });
   }
 });
 
