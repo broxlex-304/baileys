@@ -35,7 +35,8 @@ function resolveAuthDir() {
   }
   throw new Error("No writable AUTH_DIR (remove /var/data on Render Free)");
 }
-const KEEP_ALIVE_MINUTES = Math.max(2, Number(process.env.KEEP_ALIVE_MINUTES) || 5);
+// Render Free sleeps ~15m without inbound HTTP — ping under that window.
+const KEEP_ALIVE_MINUTES = Math.max(2, Number(process.env.KEEP_ALIVE_MINUTES) || 4);
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -189,35 +190,50 @@ async function resetSession() {
   await startSession();
 }
 
-/** Render free tier sleeps after ~15m without inbound HTTP. Self-ping uses public URL. */
+/**
+ * Render Free sleeps after ~15m with no inbound HTTP.
+ * Self-ping the public /health URL while the process is awake to stay warm.
+ * (Once spun down, only an external monitor can wake it.)
+ */
 function startKeepAlive() {
   const base = (
     process.env.RENDER_EXTERNAL_URL ||
     process.env.PUBLIC_URL ||
     process.env.KEEP_ALIVE_URL ||
-    ""
+    "https://baileys-uimd.onrender.com"
   ).trim();
-  if (!base) {
-    console.log(
-      "Keep-alive: off (Render sets RENDER_EXTERNAL_URL; or set KEEP_ALIVE_URL)"
-    );
-    return;
-  }
-  const url = `${base.replace(/\/$/, "")}/health`;
-  const ping = async () => {
+  const publicUrl = `${base.replace(/\/$/, "")}/health`;
+  const localUrl = `http://127.0.0.1:${PORT}/health`;
+
+  const pingOne = async (url) => {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      const res = await fetch(url, {
+        method: "GET",
+        signal: AbortSignal.timeout(15000),
+        headers: { "User-Agent": "martech-baileys-keepalive/1" },
+      });
       console.log(`Keep-alive ${url} → HTTP ${res.status}`);
+      return true;
     } catch (err) {
-      console.warn("Keep-alive failed:", err.message || err);
+      console.warn(`Keep-alive failed (${url}):`, err.message || err);
+      return false;
     }
   };
-  setTimeout(ping, 45_000);
+
+  const ping = async () => {
+    // Prefer public URL (counts as inbound on Render). Fall back to localhost.
+    const ok = await pingOne(publicUrl);
+    if (!ok && publicUrl !== localUrl) {
+      await pingOne(localUrl);
+    }
+  };
+
+  setTimeout(ping, 30_000);
   setInterval(ping, KEEP_ALIVE_MINUTES * 60 * 1000);
-  console.log(`Keep-alive: every ${KEEP_ALIVE_MINUTES}m → ${url}`);
+  console.log(`Keep-alive: every ${KEEP_ALIVE_MINUTES}m → ${publicUrl}`);
 }
 
-// Public — chatbot keep-alive ping hits GET /
+// Public — chatbot / UptimeRobot keep-alive hits GET /health or /ping
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
@@ -225,6 +241,10 @@ app.get("/health", (_req, res) => {
     qr_ready: Boolean(qrRaw),
     session_starting: sessionStarting,
   });
+});
+
+app.get("/ping", (_req, res) => {
+  res.status(200).type("text").send("ok");
 });
 
 app.get("/", (_req, res) => {
