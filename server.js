@@ -17,6 +17,11 @@ const PORT = Number(process.env.PORT) || 10000;
 let AUTH_DIR = process.env.AUTH_DIR || "./baileys_auth";
 const API_KEY = (process.env.API_KEY || process.env.HF_TOKEN || "").trim();
 
+function isEphemeralAuthDir(dir) {
+  const d = String(dir || "").replace(/\\/g, "/");
+  return !d.startsWith("/var/data");
+}
+
 function resolveAuthDir() {
   const candidates = [AUTH_DIR, "./baileys_auth"].filter(
     (p, i, a) => p && a.indexOf(p) === i
@@ -28,12 +33,31 @@ function resolveAuthDir() {
       fs.writeFileSync(testFile, "ok");
       fs.unlinkSync(testFile);
       AUTH_DIR = dir;
+      if (isEphemeralAuthDir(AUTH_DIR)) {
+        console.warn(
+          "AUTH_DIR=%s is ephemeral — QR login will be lost on Render redeploy/sleep. Mount a disk at /var/data and set AUTH_DIR=/var/data/baileys_auth",
+          AUTH_DIR
+        );
+      } else {
+        console.log("AUTH_DIR=%s (persistent mount path)", AUTH_DIR);
+      }
       return dir;
     } catch (e) {
       console.warn("AUTH_DIR not writable (%s): %s", dir, e.message);
     }
   }
   throw new Error("No writable AUTH_DIR (remove /var/data on Render Free)");
+}
+
+function authRegistered() {
+  try {
+    const credsPath = `${AUTH_DIR}/creds.json`;
+    if (!fs.existsSync(credsPath)) return false;
+    const creds = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+    return Boolean(creds && creds.registered);
+  } catch {
+    return false;
+  }
 }
 // Render Free sleeps ~15m without inbound HTTP — ping under that window.
 const KEEP_ALIVE_MINUTES = Math.max(2, Number(process.env.KEEP_ALIVE_MINUTES) || 4);
@@ -125,6 +149,10 @@ async function startSession() {
       browser: Browsers.macOS("Desktop"),
       syncFullHistory: false,
       markOnlineOnConnect: false,
+      // Match the previously-stable HF Baileys space: keep the WA socket warm
+      // so temporary network blips don't drop the linked session as often.
+      connectTimeoutMs: 60_000,
+      keepAliveIntervalMs: 10_000,
     });
 
     sock.ev.on("creds.update", saveCreds);
@@ -235,11 +263,15 @@ function startKeepAlive() {
 
 // Public — chatbot / UptimeRobot keep-alive hits GET /health or /ping
 app.get("/health", (_req, res) => {
+  const registered = authRegistered();
   res.json({
     ok: true,
     linked,
     qr_ready: Boolean(qrRaw),
     session_starting: sessionStarting,
+    registered,
+    auth_dir: AUTH_DIR,
+    auth_persistent: !isEphemeralAuthDir(AUTH_DIR),
   });
 });
 

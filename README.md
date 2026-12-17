@@ -85,6 +85,8 @@ This app **self-pings** `GET /health` every **5 minutes** when `RENDER_EXTERNAL_
 
 Free has **no persistent disk** — session files are lost on redeploy/cold start; scan QR again when needed.
 
+**Stay linked like before:** attach a Render disk at `/var/data` and set `AUTH_DIR=/var/data/baileys_auth`. Check `GET /health` → `auth_persistent: true`. Without that, every redeploy forces a new QR scan.
+
 ## Troubleshooting: `bad-request` while Connected
 
 If `/status` says connected but `/api/send` returns `{"error":"bad-request"}`:
